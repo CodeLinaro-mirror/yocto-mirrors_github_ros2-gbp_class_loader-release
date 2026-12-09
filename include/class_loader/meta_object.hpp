@@ -34,7 +34,6 @@
 #ifndef CLASS_LOADER__META_OBJECT_HPP_
 #define CLASS_LOADER__META_OBJECT_HPP_
 
-#include <memory>
 #include <string>
 #include <typeinfo>
 #include <utility>
@@ -152,7 +151,7 @@ protected:
    */
   virtual void dummyMethod() {}
 
-  std::unique_ptr<AbstractMetaObjectBaseImpl> impl_;
+  AbstractMetaObjectBaseImpl * impl_;
 };
 
 template<class ... Ts>

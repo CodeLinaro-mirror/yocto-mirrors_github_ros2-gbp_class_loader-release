@@ -33,7 +33,6 @@
 #define CLASS_LOADER__CLASS_LOADER_HPP_
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <functional>
@@ -109,7 +108,7 @@ public:
    * @return vector of strings indicating names of instantiable classes derived from <Base>
    */
   template<class Base>
-  [[nodiscard]] std::vector<std::string> getAvailableClasses() const
+  std::vector<std::string> getAvailableClasses() const
   {
     return class_loader::impl::getAvailableClasses<Base>(this);
   }
@@ -125,14 +124,13 @@ public:
    * by InterfaceTraits of the Base class)
    * @return A std::shared_ptr<Base> to newly created plugin object
    */
-  template<class Base, class ... Args>
-  requires InterfaceConstructible<Base, Args...>
-  [[nodiscard]] std::shared_ptr<Base> createInstance(
-    const std::string & derived_class_name, Args &&... args)
+  template<class Base, class ... Args,
+    std::enable_if_t<is_interface_constructible_v<Base, Args...>, bool> = true>
+  std::shared_ptr<Base> createInstance(const std::string & derived_class_name, Args &&... args)
   {
     return std::shared_ptr<Base>(
       createRawInstance<Base>(derived_class_name, true, std::forward<Args>(args)...),
-      [this](Base * p) {onPluginDeletion<Base>(p);}
+      std::bind(&ClassLoader::onPluginDeletion<Base>, this, std::placeholders::_1)
     );
   }
 
@@ -151,15 +149,14 @@ public:
    * by InterfaceTraits of the Base class)
    * @return A std::unique_ptr<Base> to newly created plugin object.
    */
-  template<class Base, class ... Args>
-  requires InterfaceConstructible<Base, Args...>
-  [[nodiscard]] UniquePtr<Base> createUniqueInstance(
-    const std::string & derived_class_name, Args &&... args)
+  template<class Base, class ... Args,
+    std::enable_if_t<is_interface_constructible_v<Base, Args...>, bool> = true>
+  UniquePtr<Base> createUniqueInstance(const std::string & derived_class_name, Args &&... args)
   {
     Base * raw = createRawInstance<Base>(derived_class_name, true, std::forward<Args>(args)...);
     return std::unique_ptr<Base, DeleterType<Base>>(
       raw,
-      [this](Base * p) {onPluginDeletion<Base>(p);}
+      std::bind(&ClassLoader::onPluginDeletion<Base>, this, std::placeholders::_1)
     );
   }
 
@@ -178,10 +175,9 @@ public:
    * by InterfaceTraits of the Base class)
    * @return An unmanaged (i.e. not a shared_ptr) Base* to newly created plugin object.
    */
-  template<class Base, class ... Args>
-  requires InterfaceConstructible<Base, Args...>
-  [[nodiscard]] Base * createUnmanagedInstance(
-    const std::string & derived_class_name, Args &&... args)
+  template<class Base, class ... Args,
+    std::enable_if_t<is_interface_constructible_v<Base, Args...>, bool> = true>
+  Base * createUnmanagedInstance(const std::string & derived_class_name, Args &&... args)
   {
     return createRawInstance<Base>(derived_class_name, false, std::forward<Args>(args)...);
   }
@@ -194,10 +190,11 @@ public:
    * @return true if yes it is available, false otherwise
    */
   template<class Base>
-  [[nodiscard]] bool isClassAvailable(const std::string & class_name) const
+  bool isClassAvailable(const std::string & class_name) const
   {
     std::vector<std::string> available_classes = getAvailableClasses<Base>();
-    return std::ranges::find(available_classes, class_name) != available_classes.end();
+    return std::find(
+      available_classes.begin(), available_classes.end(), class_name) != available_classes.end();
   }
 
   /**
@@ -205,7 +202,7 @@ public:
    *
    * @return the full-qualified path and name of the library
    */
-  [[nodiscard]] CLASS_LOADER_PUBLIC
+  CLASS_LOADER_PUBLIC
   const std::string & getLibraryPath() const;
 
   /**
@@ -218,7 +215,7 @@ public:
    * @param library_path The path to the library to load
    * @return true if library is loaded within this ClassLoader object's scope, otherwise false
    */
-  [[nodiscard]] CLASS_LOADER_PUBLIC
+  CLASS_LOADER_PUBLIC
   bool isLibraryLoaded() const;
 
   /**
@@ -227,7 +224,7 @@ public:
    *
    * @return true if library is loaded within the scope of the plugin system, otherwise false
    */
-  [[nodiscard]] CLASS_LOADER_PUBLIC
+  CLASS_LOADER_PUBLIC
   bool isLibraryLoadedByAnyClassloader() const;
 
   /**
@@ -237,7 +234,7 @@ public:
    *
    * @return true if ondemand load and unload is active, otherwise false
    */
-  [[nodiscard]] CLASS_LOADER_PUBLIC
+  CLASS_LOADER_PUBLIC
   bool isOnDemandLoadUnloadEnabled() const;
 
   /**
@@ -314,8 +311,8 @@ private:
    * by InterfaceTraits of the Base class)
    * @return A Base* to newly created plugin object.
    */
-  template<class Base, class ... Args>
-  requires InterfaceConstructible<Base, Args...>
+  template<class Base, class ... Args,
+    std::enable_if_t<is_interface_constructible_v<Base, Args...>, bool> = true>
   Base * createRawInstance(const std::string & derived_class_name, bool managed, Args &&... args)
   {
     if (!managed) {
@@ -380,7 +377,7 @@ private:
   std::recursive_mutex load_ref_count_mutex_;
   int plugin_ref_count_;
   std::recursive_mutex plugin_ref_count_mutex_;
-  static std::atomic<bool> has_unmanaged_instance_been_created_;
+  static bool has_unmanaged_instance_been_created_;
 };
 
 }  // namespace class_loader

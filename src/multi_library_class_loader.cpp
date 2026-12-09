@@ -29,9 +29,7 @@
 
 #include "class_loader/multi_library_class_loader.hpp"
 
-#include <algorithm>
 #include <cstddef>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -39,7 +37,7 @@
 namespace class_loader
 {
 
-using ClassLoaderPtrVector = std::vector<std::shared_ptr<class_loader::ClassLoader>>;
+typedef std::vector<std::shared_ptr<class_loader::ClassLoader>> ClassLoaderPtrVector;
 
 class ClassLoaderDependency
 {
@@ -81,7 +79,7 @@ ClassLoaderPtrVectorImpl & getClassLoaderPtrVectorImpl()
 }
 
 MultiLibraryClassLoader::MultiLibraryClassLoader(bool enable_ondemand_loadunload)
-: impl_(std::make_unique<MultiLibraryClassLoaderImpl>())
+: impl_(new MultiLibraryClassLoaderImpl())
 {
   impl_->enable_ondemand_loadunload_ = enable_ondemand_loadunload;
 }
@@ -89,6 +87,7 @@ MultiLibraryClassLoader::MultiLibraryClassLoader(bool enable_ondemand_loadunload
 MultiLibraryClassLoader::~MultiLibraryClassLoader()
 {
   shutdownAllClassLoaders();
+  delete impl_;
 }
 
 std::vector<std::string> MultiLibraryClassLoader::getRegisteredLibraries() const
@@ -129,7 +128,8 @@ ClassLoaderVector MultiLibraryClassLoader::getAllAvailableClassLoaders() const
 bool MultiLibraryClassLoader::isLibraryAvailable(const std::string & library_name) const
 {
   std::vector<std::string> available_libraries = getRegisteredLibraries();
-  return std::ranges::find(available_libraries, library_name) != available_libraries.end();
+  return available_libraries.end() != std::find(
+    available_libraries.begin(), available_libraries.end(), library_name);
 }
 
 void MultiLibraryClassLoader::loadLibrary(const std::string & library_path)
@@ -161,11 +161,11 @@ int MultiLibraryClassLoader::unloadLibrary(const std::string & library_path)
       impl_->active_class_loaders_[library_path] = nullptr;
       std::lock_guard<std::mutex> lock(getClassLoaderPtrVectorImpl().loader_mutex_);
       auto & class_loader_ptrs = getClassLoaderPtrVectorImpl().class_loader_ptrs_;
-      if (auto iter = std::ranges::find(
-          class_loader_ptrs, loader, [](const auto & p) {return p.get();});
-        iter != class_loader_ptrs.end())
-      {
-        class_loader_ptrs.erase(iter);
+      for (auto iter = class_loader_ptrs.begin(); iter != class_loader_ptrs.end(); ++iter) {
+        if (iter->get() == loader) {
+          class_loader_ptrs.erase(iter);
+          break;
+        }
       }
     }
   }

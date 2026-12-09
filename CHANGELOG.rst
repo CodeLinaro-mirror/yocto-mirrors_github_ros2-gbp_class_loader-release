@@ -2,31 +2,18 @@
 Changelog for package class_loader
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-3.0.3 (2026-10-22)
+2.9.5 (2026-12-08)
 ------------------
-* Include missing dependency in package.xml (`#235 <https://github.com/ros/class_loader/issues/235>`_)
-* Contributors: Alejandro Hernández Cordero
 
-3.0.2 (2026-09-04)
-------------------
-* Make loadLibrary()/unloadLibrary() safe against concurrent load and unload (`#234 <https://github.com/ros/class_loader/issues/234>`_)
-* Contributors: Tamaki Nishino
-
-3.0.1 (2026-07-09)
-------------------
-* concurrent accesses well-defined (`#231 <https://github.com/ros/class_loader//issues/231>`_)
-* Cpp20 part3 (`#230 <https://github.com/ros/class_loader//issues/230>`_)
-* Cpp20 part2 (`#229 <https://github.com/ros/class_loader//issues/229>`_)
-* Include CPP20 and related changes (`#228 <https://github.com/ros/class_loader//issues/228>`_)
-* Contributors: Alejandro Hernández Cordero
-
-3.0.0 (2026-05-06)
-------------------
+* Construct global data when the library is loaded to prevent use-after-destruction at exit (`#257 <https://github.com/ros/class_loader/issues/257>`_) (`#260 <https://github.com/ros/class_loader/issues/260>`_)
+* Update CI to run against lyrical, instrument the library with sanitizers, and lower ASLR entropy for ThreadSanitizer (`#242 <https://github.com/ros/class_loader/issues/242>`_) (`#258 <https://github.com/ros/class_loader/issues/258>`_)
+* Contributors: Alejandro Hernández Cordero, Michael Carroll, Robin Van Cauwenbergh
 
 2.9.4 (2026-04-15)
 ------------------
 
 * Fix compiler error with clang (`#227 <https://github.com/ros/class_loader/issues/227>`_)
+
 * Contributors: Alejandro Hernández Cordero
 
 2.9.3 (2026-04-09)
