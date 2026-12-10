@@ -1,3 +1,26 @@
+## class_loader (rolling) - 3.1.0-1
+
+The packages in the `class_loader` repository were released into the `rolling` distro by running `/usr/bin/bloom-release --non-interactive --no-web --ros-distro rolling class_loader --override-release-repository-push-url https://github.com/ros2-gbp/class_loader-release.git` on `Thu, 10 Dec 2026 02:46:58 -0000`
+
+The `class_loader` package was released.
+
+Version of package(s) in repository `class_loader`:
+
+- upstream repository: https://github.com/ros/class_loader.git
+- release repository: https://github.com/ros2-gbp/class_loader-release.git
+- rosdistro version: `3.0.3-1`
+- old version: `3.0.3-1`
+- new version: `3.1.0-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.1`
+- rosdep version: `0.27.0`
+- rosdistro version: `1.1.0`
+- vcstools version: `0.1.42`
+
+
 ## class_loader (lyrical) - 2.9.5-1
 
 The packages in the `class_loader` repository were released into the `lyrical` distro by running `/usr/bin/bloom-release --ros-distro lyrical --override-release-repository-push-url git@github.com:ros2-gbp/class_loader-release.git class_loader` on `Wed, 09 Dec 2026 01:23:23 -0000`
