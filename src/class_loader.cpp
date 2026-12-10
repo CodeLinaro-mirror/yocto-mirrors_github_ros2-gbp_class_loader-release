@@ -48,15 +48,17 @@ void ClassLoader::setUnmanagedInstanceBeenCreated(bool state)
 
 std::string systemLibraryFormat(const std::string & library_name)
 {
-  return rcpputils::get_platform_library_name(library_name);
+  return impl::get_platform_library_name(library_name);
 }
 
 ClassLoader::ClassLoader(const std::string & library_path, bool ondemand_load_unload)
 : ondemand_load_unload_(ondemand_load_unload),
   library_path_(library_path),
   load_ref_count_(0),
-  plugin_ref_count_(0)
+  plugin_ref_count_(0),
+  deleter_context_(std::make_shared<DeleterContext>())
 {
+  deleter_context_->loader = this;
   CONSOLE_BRIDGE_logDebug(
     "class_loader.ClassLoader: "
     "Constructing new ClassLoader (%p) bound to library %s.",
@@ -72,7 +74,54 @@ ClassLoader::~ClassLoader()
     "%s",
     "class_loader.ClassLoader: Destroying class loader, "
     "unloading associated library...\n");
-  unloadLibrary();  // TODO(mikaelarguedas): while(unloadLibrary() > 0){} ??
+  std::lock_guard<std::recursive_mutex> lock(deleter_context_->mutex);
+  std::lock_guard<std::recursive_mutex> ref_count_lock(plugin_ref_count_mutex_);
+  std::lock_guard<std::recursive_mutex> load_ref_lock(load_ref_count_mutex_);
+
+  if (getLibraryPath().empty() || load_ref_count_ <= 0) {
+    deleter_context_->loader = nullptr;
+    return;
+  }
+
+  if (plugin_ref_count_ > 0) {
+    // Managed instances outlive this loader. Open another handle to the library for them, so it
+    // stays loaded until the last of them is deleted (see makeDeleter()), even once nothing else
+    // uses it. If that fails, pin the library instead, so it is never unloaded.
+    std::string error = "library not loaded";
+    try {
+      deleter_context_->library = class_loader::impl::openLoadedLibraryAgain(getLibraryPath());
+    } catch (const std::exception & e) {
+      error = e.what();
+    }
+    if (deleter_context_->library) {
+      deleter_context_->orphaned_instances = static_cast<std::size_t>(plugin_ref_count_);
+    } else {
+      CONSOLE_BRIDGE_logError(
+        "class_loader.ClassLoader: Destroying ClassLoader for %s while objects created by it "
+        "exist, and could not open the library again for them (%s). Pinning it instead, so it "
+        "will stay loaded.", getLibraryPath().c_str(), error.c_str());
+      try {
+        class_loader::impl::pinLibrary(getLibraryPath());
+      } catch (...) {
+        // pinLibrary() logs if it fails to pin; an exception here can only be from allocation.
+      }
+    }
+  }
+
+  // Unbind from the library however many times loadLibrary() was called. Leaving this loader
+  // registered as an owner of the library's classes would leave a dangling pointer behind, and a
+  // later ClassLoader at the same address would appear to own them.
+  try {
+    class_loader::impl::unloadLibrary(getLibraryPath(), this);
+  } catch (const std::exception & e) {
+    CONSOLE_BRIDGE_logError(
+      "class_loader.ClassLoader: Could not unload %s: %s", getLibraryPath().c_str(), e.what());
+  } catch (...) {
+    CONSOLE_BRIDGE_logError(
+      "class_loader.ClassLoader: Could not unload %s", getLibraryPath().c_str());
+  }
+  load_ref_count_ = 0;
+  deleter_context_->loader = nullptr;
 }
 
 const std::string & ClassLoader::getLibraryPath() const
@@ -123,7 +172,9 @@ int ClassLoader::unloadLibraryInternal(bool lock_plugin_ref_count)
   std::lock_guard<std::recursive_mutex> load_ref_lock(load_ref_count_mutex_);
 
   try {
-    if (plugin_ref_count_ > 0) {
+    if (plugin_ref_count_ > 0 && isOnDemandLoadUnloadEnabled()) {
+      // Expected: onPluginDeletion() unloads the library once the last object is destroyed.
+    } else if (plugin_ref_count_ > 0) {
       CONSOLE_BRIDGE_logWarn(
         "%s",
         "class_loader.ClassLoader: SEVERE WARNING!!! "

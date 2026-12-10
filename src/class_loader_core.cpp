@@ -37,23 +37,35 @@
 #include <string>
 #include <vector>
 
+#include "console_bridge/console.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 namespace class_loader
 {
 namespace impl
 {
 
 // Global data
+//
+// These are allocated on first use and never destroyed. A ClassLoader or MultiLibraryClassLoader
+// with static storage duration (e.g. a static pluginlib::ClassLoader) may be destroyed after
+// them at exit, and still needs them to unload its libraries (ros/class_loader#33).
 
 std::recursive_mutex & getLoadedLibraryVectorMutex()
 {
-  static std::recursive_mutex m;
-  return m;
+  static auto * m = new std::recursive_mutex();
+  return *m;
 }
 
 std::recursive_mutex & getPluginBaseToFactoryMapMapMutex()
 {
-  static std::recursive_mutex m;
-  return m;
+  static auto * m = new std::recursive_mutex();
+  return *m;
 }
 
 namespace
@@ -61,15 +73,15 @@ namespace
 // Serializes loadLibrary()/unloadLibrary() so a dlopen() never overlaps a dlclose().
 std::recursive_mutex & getLoaderMutex()
 {
-  static std::recursive_mutex m;
-  return m;
+  static auto * m = new std::recursive_mutex();
+  return *m;
 }
 }  // namespace
 
 BaseToFactoryMapMap & getGlobalPluginBaseToFactoryMapMap()
 {
-  static BaseToFactoryMapMap instance;
-  return instance;
+  static auto * instance = new BaseToFactoryMapMap();
+  return *instance;
 }
 
 FactoryMap & getFactoryMapForBaseClass(const std::string & typeid_base_class_name)
@@ -81,20 +93,20 @@ FactoryMap & getFactoryMapForBaseClass(const std::string & typeid_base_class_nam
 
 MetaObjectGraveyardVector & getMetaObjectGraveyard()
 {
-  static MetaObjectGraveyardVector instance;
-  return instance;
+  static auto * instance = new MetaObjectGraveyardVector();
+  return *instance;
 }
 
 LibraryVector & getLoadedLibraryVector()
 {
-  static LibraryVector instance;
-  return instance;
+  static auto * instance = new LibraryVector();
+  return *instance;
 }
 
 std::string & getCurrentlyLoadingLibraryNameReference()
 {
-  static std::string library_name;
-  return library_name;
+  static auto * library_name = new std::string();
+  return *library_name;
 }
 
 std::string getCurrentlyLoadingLibraryName()
@@ -140,6 +152,32 @@ void hasANonPurePluginLibraryBeenOpened(bool hasIt)
 {
   hasANonPurePluginLibraryBeenOpenedReference() = hasIt;
 }
+
+namespace
+{
+// Constructs the global data above, and console_bridge's output handler (a function-local static
+// that unloading logs through), when this library is loaded. They are then constructed before,
+// and so destroyed after, any static object of a program using class_loader. A ClassLoader can
+// unload its library during static destruction, for example when it is owned by a static
+// MultiLibraryClassLoader or kept alive by an instance held in a static variable.
+struct GlobalDataInitializer
+{
+  GlobalDataInitializer()
+  {
+    (void)getLoadedLibraryVectorMutex();  // Also constructs getLoaderMutex().
+    (void)getPluginBaseToFactoryMapMapMutex();
+    (void)getGlobalPluginBaseToFactoryMapMap();
+    (void)getMetaObjectGraveyard();
+    (void)getLoadedLibraryVector();
+    (void)getCurrentlyLoadingLibraryNameReference();
+    (void)getCurrentlyActiveClassLoaderReference();
+    (void)hasANonPurePluginLibraryBeenOpenedReference();
+    (void)console_bridge::getLogLevel();
+  }
+};
+
+const GlobalDataInitializer global_data_initializer;
+}  // namespace
 
 
 // MetaObject search/insert/removal/query
@@ -195,18 +233,24 @@ filterAllMetaObjectsAssociatedWithLibrary(
 MetaObjectVector
 allMetaObjectsForClassLoader(const ClassLoader * owner)
 {
+  // Filter under the lock too: other threads change owners and destroy metaobjects under it.
+  std::lock_guard<std::recursive_mutex> lock(getPluginBaseToFactoryMapMapMutex());
   return filterAllMetaObjectsOwnedBy(allMetaObjects(), owner);
 }
 
 MetaObjectVector
 allMetaObjectsForLibrary(const std::string & library_path)
 {
+  // Filter under the lock too: other threads change owners and destroy metaobjects under it.
+  std::lock_guard<std::recursive_mutex> lock(getPluginBaseToFactoryMapMapMutex());
   return filterAllMetaObjectsAssociatedWithLibrary(allMetaObjects(), library_path);
 }
 
 MetaObjectVector
 allMetaObjectsForLibraryOwnedBy(const std::string & library_path, const ClassLoader * owner)
 {
+  // Filter under the lock too: other threads change owners and destroy metaobjects under it.
+  std::lock_guard<std::recursive_mutex> lock(getPluginBaseToFactoryMapMapMutex());
   return filterAllMetaObjectsOwnedBy(allMetaObjectsForLibrary(library_path), owner);
 }
 
@@ -229,12 +273,7 @@ void destroyMetaObjectsForLibrary(
     if (meta_obj->getAssociatedLibraryPath() == library_path && meta_obj->isOwnedBy(loader)) {
       meta_obj->removeOwningClassLoader(loader);
       if (!meta_obj->isOwnedByAnybody()) {
-        FactoryMap::iterator factory_itr_copy = factory_itr;
-        factory_itr++;
-        // TODO(mikaelarguedas) fix this when branching out for melodic
-        // Note: map::erase does not return iterator like vector::erase does.
-        // Hence the ugliness of this code and a need for copy. Should be fixed in next C++ revision
-        factories.erase(factory_itr_copy);
+        factory_itr = factories.erase(factory_itr);
 
         // Insert into graveyard
         // We remove the metaobject from its factory map, but we don't destroy it...instead it
@@ -302,19 +341,24 @@ bool isLibraryLoadedByAnybody(const std::string & library_path)
 
 bool isLibraryLoaded(const std::string & library_path, const ClassLoader * loader)
 {
+  // Answer from one consistent state, in the same lock order as unloadLibrary().
+  std::lock_guard<std::recursive_mutex> llv_lock(getLoadedLibraryVectorMutex());
+  std::lock_guard<std::recursive_mutex> b2fmm_lock(getPluginBaseToFactoryMapMapMutex());
   bool is_lib_loaded_by_anyone = isLibraryLoadedByAnybody(library_path);
   size_t num_meta_objs_for_lib = allMetaObjectsForLibrary(library_path).size();
   size_t num_meta_objs_for_lib_bound_to_loader =
     allMetaObjectsForLibraryOwnedBy(library_path, loader).size();
   bool are_meta_objs_bound_to_loader =
     (0 == num_meta_objs_for_lib) ? true : (
-    num_meta_objs_for_lib_bound_to_loader <= num_meta_objs_for_lib);
+    num_meta_objs_for_lib_bound_to_loader == num_meta_objs_for_lib);
 
   return is_lib_loaded_by_anyone && are_meta_objs_bound_to_loader;
 }
 
 std::vector<std::string> getAllLibrariesUsedByClassLoader(const ClassLoader * loader)
 {
+  // Hold the lock while reading the metaobjects too: other threads destroy them under it.
+  std::lock_guard<std::recursive_mutex> lock(getPluginBaseToFactoryMapMapMutex());
   MetaObjectVector all_loader_meta_objs = allMetaObjectsForClassLoader(loader);
   std::vector<std::string> all_libs;
   for (auto & meta_obj : all_loader_meta_objs) {
@@ -418,13 +462,13 @@ void loadLibrary(const std::string & library_path, ClassLoader * loader)
     return;
   }
 
-  std::shared_ptr<rcpputils::SharedLibrary> library_handle;
+  std::shared_ptr<SharedLibrary> library_handle;
 
   {
     setCurrentlyActiveClassLoader(loader);
     setCurrentlyLoadingLibraryName(library_path);
     try {
-      library_handle = std::make_shared<rcpputils::SharedLibrary>(library_path.c_str());
+      library_handle = std::make_shared<SharedLibrary>(library_path.c_str());
     } catch (const std::runtime_error & e) {
       setCurrentlyLoadingLibraryName("");
       setCurrentlyActiveClassLoader(nullptr);
@@ -466,8 +510,57 @@ void loadLibrary(const std::string & library_path, ClassLoader * loader)
   // Insert library into global loaded library vectory
   std::lock_guard<std::recursive_mutex> llv_lock(getLoadedLibraryVectorMutex());
   LibraryVector & open_libraries = getLoadedLibraryVector();
-  // Note: rcpputils::SharedLibrary automatically calls load() when library passed to constructor
+  // Note: SharedLibrary automatically calls load() when library passed to constructor
   open_libraries.push_back(LibraryPair(library_path, library_handle));
+}
+
+void pinLibrary(const std::string & library_path)
+{
+  std::lock_guard<std::recursive_mutex> llv_lock(getLoadedLibraryVectorMutex());
+  LibraryVector::iterator itr = findLoadedLibrary(library_path);
+  if (itr == getLoadedLibraryVector().end()) {
+    return;
+  }
+  const std::string & path = itr->second->get_library_path();
+#ifdef _WIN32
+  HMODULE handle = nullptr;
+  const bool pinned = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, path.c_str(), &handle);
+#else
+#ifdef __APPLE__
+  // dyld ignores RTLD_NODELETE if combined with RTLD_NOLOAD. The library is already loaded, so
+  // opening it again only adds a reference; RTLD_NODELETE keeps it mapped.
+  void * handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_NODELETE);
+#else
+  // RTLD_NOLOAD only looks up the already-loaded library; RTLD_NODELETE keeps it mapped.
+  void * handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
+  const bool pinned = handle != nullptr;
+  if (pinned) {
+    dlclose(handle);  // Drops the reference this call added; the library stays pinned.
+  }
+#endif
+  if (!pinned) {
+    CONSOLE_BRIDGE_logWarn(
+      "class_loader.impl: Could not pin library %s; unloading it while unmanaged instances "
+      "exist will crash.", path.c_str());
+  }
+}
+
+std::shared_ptr<SharedLibrary> openLoadedLibraryAgain(const std::string & library_path)
+{
+  std::lock_guard<std::recursive_mutex> loader_lock(getLoaderMutex());
+  std::lock_guard<std::recursive_mutex> llv_lock(getLoadedLibraryVectorMutex());
+  LibraryVector::iterator itr = findLoadedLibrary(library_path);
+  if (itr == getLoadedLibraryVector().end()) {
+    return nullptr;
+  }
+  return std::make_shared<SharedLibrary>(itr->second->get_library_path().c_str());
+}
+
+void closeLibraryHandle(std::shared_ptr<SharedLibrary> & handle)
+{
+  std::lock_guard<std::recursive_mutex> loader_lock(getLoaderMutex());
+  handle.reset();
 }
 
 void unloadLibrary(const std::string & library_path, ClassLoader * loader)
@@ -519,7 +612,7 @@ void unloadLibrary(const std::string & library_path, ClassLoader * loader)
         return;
       } catch (const std::runtime_error & e) {
         throw class_loader::LibraryUnloadException(
-                "Could not unload library (rcpputils exception = " + std::string(e.what()) + ")");
+                "Could not unload library (exception = " + std::string(e.what()) + ")");
       }
     } else {
       CONSOLE_BRIDGE_logDebug(
