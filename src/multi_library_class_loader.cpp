@@ -29,57 +29,27 @@
 
 #include "class_loader/multi_library_class_loader.hpp"
 
+#include <algorithm>
 #include <cstddef>
-#include <mutex>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "console_bridge/console.h"
+
 namespace class_loader
 {
-
-typedef std::vector<std::shared_ptr<class_loader::ClassLoader>> ClassLoaderPtrVector;
-
-class ClassLoaderDependency
-{
-protected:
-  ClassLoaderDependency()
-  {
-    // make the static variable in `ClassLoader` destroyed after `class_loader_ptrs_`,
-    // which is a member of ClassLoaderPtrVectorImpl defined as a static instance in the
-    // `getClassLoaderPtrVectorImpl`
-    class_loader::impl::getLoadedLibraryVectorMutex();
-    class_loader::impl::getPluginBaseToFactoryMapMapMutex();
-    class_loader::impl::getGlobalPluginBaseToFactoryMapMap();
-    class_loader::impl::getMetaObjectGraveyard();
-    class_loader::impl::getLoadedLibraryVector();
-    class_loader::impl::getCurrentlyLoadingLibraryName();
-    class_loader::impl::getCurrentlyActiveClassLoader();
-    class_loader::impl::hasANonPurePluginLibraryBeenOpened();
-  }
-};
-
-class ClassLoaderPtrVectorImpl : public ClassLoaderDependency
-{
-public:
-  ClassLoaderPtrVector class_loader_ptrs_;
-  std::mutex loader_mutex_;
-};
 
 class MultiLibraryClassLoaderImpl
 {
 public:
   bool enable_ondemand_loadunload_;
-  LibraryToClassLoaderMap active_class_loaders_;
+  std::map<LibraryPath, std::shared_ptr<ClassLoader>> active_class_loaders_;
 };
 
-ClassLoaderPtrVectorImpl & getClassLoaderPtrVectorImpl()
-{
-  static ClassLoaderPtrVectorImpl instance;
-  return instance;
-}
-
 MultiLibraryClassLoader::MultiLibraryClassLoader(bool enable_ondemand_loadunload)
-: impl_(new MultiLibraryClassLoaderImpl())
+: impl_(std::make_unique<MultiLibraryClassLoaderImpl>())
 {
   impl_->enable_ondemand_loadunload_ = enable_ondemand_loadunload;
 }
@@ -87,7 +57,6 @@ MultiLibraryClassLoader::MultiLibraryClassLoader(bool enable_ondemand_loadunload
 MultiLibraryClassLoader::~MultiLibraryClassLoader()
 {
   shutdownAllClassLoaders();
-  delete impl_;
 }
 
 std::vector<std::string> MultiLibraryClassLoader::getRegisteredLibraries() const
@@ -103,7 +72,7 @@ std::vector<std::string> MultiLibraryClassLoader::getRegisteredLibraries() const
 
 ClassLoader * MultiLibraryClassLoader::getClassLoaderForLibrary(const std::string & library_path)
 {
-  return impl_->active_class_loaders_[library_path];
+  return impl_->active_class_loaders_[library_path].get();
 }
 
 const ClassLoader *
@@ -113,14 +82,14 @@ MultiLibraryClassLoader::getClassLoaderForLibrary(const std::string & library_pa
   if (it == impl_->active_class_loaders_.end()) {
     return nullptr;
   }
-  return it->second;
+  return it->second.get();
 }
 
 ClassLoaderVector MultiLibraryClassLoader::getAllAvailableClassLoaders() const
 {
   ClassLoaderVector loaders;
   for (auto & it : impl_->active_class_loaders_) {
-    loaders.push_back(it.second);
+    loaders.push_back(it.second.get());
   }
   return loaders;
 }
@@ -128,26 +97,36 @@ ClassLoaderVector MultiLibraryClassLoader::getAllAvailableClassLoaders() const
 bool MultiLibraryClassLoader::isLibraryAvailable(const std::string & library_name) const
 {
   std::vector<std::string> available_libraries = getRegisteredLibraries();
-  return available_libraries.end() != std::find(
-    available_libraries.begin(), available_libraries.end(), library_name);
+  return std::ranges::find(available_libraries, library_name) != available_libraries.end();
 }
 
 void MultiLibraryClassLoader::loadLibrary(const std::string & library_path)
 {
   if (!isLibraryAvailable(library_path)) {
-    std::lock_guard<std::mutex> lock(getClassLoaderPtrVectorImpl().loader_mutex_);
-    getClassLoaderPtrVectorImpl().class_loader_ptrs_.emplace_back(
-      std::make_shared<class_loader::ClassLoader>(library_path, isOnDemandLoadUnloadEnabled())
-    );
     impl_->active_class_loaders_[library_path] =
-      getClassLoaderPtrVectorImpl().class_loader_ptrs_.back().get();
+      std::make_shared<class_loader::ClassLoader>(library_path, isOnDemandLoadUnloadEnabled());
   }
+}
+
+std::shared_ptr<ClassLoader>
+MultiLibraryClassLoader::getSharedClassLoader(const ClassLoader * loader) const
+{
+  for (const auto & it : impl_->active_class_loaders_) {
+    if (it.second.get() == loader) {
+      return it.second;
+    }
+  }
+  return nullptr;
 }
 
 void MultiLibraryClassLoader::shutdownAllClassLoaders()
 {
-  for (auto & library_path : getRegisteredLibraries()) {
-    unloadLibrary(library_path);
+  for (const auto & [library_path, loader] : impl_->active_class_loaders_) {
+    // Each managed instance holds a reference to its loader, which unloads the library when the
+    // last one is destroyed. Unloading while they exist would only warn that they still do.
+    if (loader != nullptr && loader.use_count() == 1) {
+      unloadLibrary(library_path);
+    }
   }
 }
 
@@ -159,14 +138,6 @@ int MultiLibraryClassLoader::unloadLibrary(const std::string & library_path)
     remaining_unloads = loader->unloadLibrary();
     if (remaining_unloads == 0) {
       impl_->active_class_loaders_[library_path] = nullptr;
-      std::lock_guard<std::mutex> lock(getClassLoaderPtrVectorImpl().loader_mutex_);
-      auto & class_loader_ptrs = getClassLoaderPtrVectorImpl().class_loader_ptrs_;
-      for (auto iter = class_loader_ptrs.begin(); iter != class_loader_ptrs.end(); ++iter) {
-        if (iter->get() == loader) {
-          class_loader_ptrs.erase(iter);
-          break;
-        }
-      }
     }
   }
   return remaining_unloads;

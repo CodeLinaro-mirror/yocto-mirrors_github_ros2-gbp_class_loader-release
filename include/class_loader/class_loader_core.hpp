@@ -32,6 +32,7 @@
 #ifndef CLASS_LOADER__CLASS_LOADER_CORE_HPP_
 #define CLASS_LOADER__CLASS_LOADER_CORE_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <functional>
@@ -57,9 +58,8 @@
 #include "class_loader/exceptions.hpp"
 #include "class_loader/interface_traits.hpp"
 #include "class_loader/meta_object.hpp"
+#include "class_loader/shared_library.hpp"
 #include "class_loader/visibility_control.hpp"
-
-#include "rcpputils/shared_library.hpp"
 
 /**
  * @note This header file is the internal implementation of the plugin system which is exposed
@@ -75,28 +75,15 @@ namespace impl
 {
 
 // Typedefs
-typedef std::string LibraryPath;
-typedef std::string ClassName;
-typedef std::string BaseClassName;
-typedef std::map<ClassName, impl::AbstractMetaObjectBase *> FactoryMap;
-typedef std::map<BaseClassName, FactoryMap> BaseToFactoryMapMap;
-typedef std::pair<LibraryPath, std::shared_ptr<rcpputils::SharedLibrary>> LibraryPair;
-typedef std::vector<LibraryPair> LibraryVector;
-typedef std::vector<AbstractMetaObjectBase *> MetaObjectVector;
-class MetaObjectGraveyardVector : public MetaObjectVector
-{
-public:
-  ~MetaObjectGraveyardVector()
-  {
-    // Make sure not to access the pointer value in the static variable of `getMetaObjectGraveyard()
-    // when destroying `meta_object` in the unique_ptr deleter. Because the static variable in
-    // `getMetaObjectGraveyard()` can be destructed before the static variable
-    // `g_register_plugin_ ## UniqueID` in some circumstances.
-    // NOTE of the vector dtor in the STL: if the elements themselves are pointers, the pointed-to
-    // memory is not touched in any way.  Managing the pointer is the user's responsibility.
-    clear();
-  }
-};
+using LibraryPath = std::string;
+using ClassName = std::string;
+using BaseClassName = std::string;
+using FactoryMap = std::map<ClassName, impl::AbstractMetaObjectBase *>;
+using BaseToFactoryMapMap = std::map<BaseClassName, FactoryMap>;
+using LibraryPair = std::pair<LibraryPath, std::shared_ptr<SharedLibrary>>;
+using LibraryVector = std::vector<LibraryPair>;
+using MetaObjectVector = std::vector<AbstractMetaObjectBase *>;
+using MetaObjectGraveyardVector = MetaObjectVector;
 
 CLASS_LOADER_PUBLIC
 void printDebugInfoToScreen();
@@ -277,25 +264,16 @@ registerPlugin(const std::string & class_name, const std::string & base_class_na
     [](AbstractMetaObjectBase * p) {
       getPluginBaseToFactoryMapMapMutex().lock();
       MetaObjectGraveyardVector & graveyard = getMetaObjectGraveyard();
-      for (auto iter = graveyard.begin(); iter != graveyard.end(); ++iter) {
-        if (*iter == p) {
-          graveyard.erase(iter);
-          break;
-        }
+      if (auto iter = std::ranges::find(graveyard, p); iter != graveyard.end()) {
+        graveyard.erase(iter);
       }
 
       BaseToFactoryMapMap & factory_map_map = getGlobalPluginBaseToFactoryMapMap();
-      bool erase_flag = false;
-      for (auto & factory_map_item : factory_map_map) {
-        FactoryMap & factory_map = factory_map_item.second;
-        for (auto iter = factory_map.begin(); iter != factory_map.end(); ++iter) {
-          if (iter->second == p) {
-            factory_map.erase(iter);
-            erase_flag = true;
-            break;
-          }
-        }
-        if (erase_flag) {
+      for (auto & [base_class_name, factory_map] : factory_map_map) {
+        if (auto iter = std::ranges::find(factory_map, p, &FactoryMap::value_type::second);
+        iter != factory_map.end())
+        {
+          factory_map.erase(iter);
           break;
         }
       }
@@ -318,7 +296,7 @@ registerPlugin(const std::string & class_name, const std::string & base_class_na
   // Add it to global factory map map
   getPluginBaseToFactoryMapMapMutex().lock();
   FactoryMap & factoryMap = getFactoryMapForBaseClass<Base>();
-  if (factoryMap.find(class_name) != factoryMap.end()) {
+  if (factoryMap.contains(class_name)) {
     CONSOLE_BRIDGE_logWarn(
       "class_loader.impl: SEVERE WARNING!!! "
       "A namespace collision has occurred with plugin factory for class %s. "
@@ -349,26 +327,30 @@ registerPlugin(const std::string & class_name, const std::string & base_class_na
  * by InterfaceTraits of the Base class)
  * @return A pointer to newly created plugin, note caller is responsible for object destruction
  */
-template<typename Base, class ... Args,
-  std::enable_if_t<is_interface_constructible_v<Base, Args...>, bool> = true>
+template<typename Base, class ... Args>
+requires InterfaceConstructible<Base, Args...>
 Base * createInstance(const std::string & derived_class_name, ClassLoader * loader, Args &&... args)
 {
   AbstractMetaObject<Base> * factory = nullptr;
 
   getPluginBaseToFactoryMapMapMutex().lock();
   FactoryMap & factoryMap = getFactoryMapForBaseClass<Base>();
-  if (factoryMap.find(derived_class_name) != factoryMap.end()) {
-    factory = dynamic_cast<impl::AbstractMetaObject<Base> *>(factoryMap[derived_class_name]);
+  if (auto it = factoryMap.find(derived_class_name); it != factoryMap.end()) {
+    factory = dynamic_cast<impl::AbstractMetaObject<Base> *>(it->second);
   } else {
     CONSOLE_BRIDGE_logError(
       "class_loader.impl: No metaobject exists for class type %s.", derived_class_name.c_str());
   }
+  // Check ownership under the lock (other threads change it), but construct outside it.
+  const bool owned_by_loader = factory != nullptr && factory->isOwnedBy(loader);
+  const bool owned_by_nobody = factory != nullptr && !owned_by_loader &&
+    factory->isOwnedBy(nullptr);
   getPluginBaseToFactoryMapMapMutex().unlock();
 
   Base * obj = nullptr;
-  if (factory != nullptr && factory->isOwnedBy(loader)) {
+  if (owned_by_loader) {
     obj = factory->create(std::forward<Args>(args)...);
-  } else if (factory && factory->isOwnedBy(nullptr)) {
+  } else if (owned_by_nobody) {
     CONSOLE_BRIDGE_logDebug(
       "%s",
       "class_loader.impl: ALERT!!! "
@@ -476,6 +458,39 @@ void loadLibrary(const std::string & library_path, ClassLoader * loader);
  */
 CLASS_LOADER_PUBLIC
 void unloadLibrary(const std::string & library_path, ClassLoader * loader);
+
+/**
+ * @brief Keeps a loaded library mapped in memory until the process exits.
+ *
+ * Used for libraries that unmanaged instances were created from: nothing tells class_loader when
+ * those are deleted, so the library's code must stay mapped even after it is unloaded.
+ * Bookkeeping is unaffected; unloadLibrary() still detaches it from its ClassLoaders.
+ *
+ * @param library_path - The name of the (already loaded) library to pin
+ */
+CLASS_LOADER_PUBLIC
+void pinLibrary(const std::string & library_path);
+
+/**
+ * @brief Opens another handle to an already loaded library, which keeps it loaded until closed
+ *
+ * The library is opened by the path the dynamic linker resolved when it was first loaded, so the
+ * new handle refers to the same library even if the original path would now resolve differently.
+ *
+ * @param library_path - The name of the (already loaded) library
+ * @return The new handle, or nullptr if the library is not loaded
+ * @throws std::runtime_error if the library could not be opened again
+ */
+CLASS_LOADER_PUBLIC
+std::shared_ptr<SharedLibrary> openLoadedLibraryAgain(const std::string & library_path);
+
+/**
+ * @brief Closes a handle from openLoadedLibraryAgain() without overlapping other loads or unloads
+ *
+ * @param handle - The handle to close; reset to nullptr
+ */
+CLASS_LOADER_PUBLIC
+void closeLibraryHandle(std::shared_ptr<SharedLibrary> & handle);
 
 }  // namespace impl
 }  // namespace class_loader
