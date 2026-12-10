@@ -58,9 +58,8 @@
 #include "class_loader/exceptions.hpp"
 #include "class_loader/interface_traits.hpp"
 #include "class_loader/meta_object.hpp"
+#include "class_loader/shared_library.hpp"
 #include "class_loader/visibility_control.hpp"
-
-#include "rcpputils/shared_library.hpp"
 
 /**
  * @note This header file is the internal implementation of the plugin system which is exposed
@@ -81,23 +80,10 @@ using ClassName = std::string;
 using BaseClassName = std::string;
 using FactoryMap = std::map<ClassName, impl::AbstractMetaObjectBase *>;
 using BaseToFactoryMapMap = std::map<BaseClassName, FactoryMap>;
-using LibraryPair = std::pair<LibraryPath, std::shared_ptr<rcpputils::SharedLibrary>>;
+using LibraryPair = std::pair<LibraryPath, std::shared_ptr<SharedLibrary>>;
 using LibraryVector = std::vector<LibraryPair>;
 using MetaObjectVector = std::vector<AbstractMetaObjectBase *>;
-class MetaObjectGraveyardVector : public MetaObjectVector
-{
-public:
-  ~MetaObjectGraveyardVector()
-  {
-    // Make sure not to access the pointer value in the static variable of `getMetaObjectGraveyard()
-    // when destroying `meta_object` in the unique_ptr deleter. Because the static variable in
-    // `getMetaObjectGraveyard()` can be destructed before the static variable
-    // `g_register_plugin_ ## UniqueID` in some circumstances.
-    // NOTE of the vector dtor in the STL: if the elements themselves are pointers, the pointed-to
-    // memory is not touched in any way.  Managing the pointer is the user's responsibility.
-    clear();
-  }
-};
+using MetaObjectGraveyardVector = MetaObjectVector;
 
 CLASS_LOADER_PUBLIC
 void printDebugInfoToScreen();
@@ -355,12 +341,16 @@ Base * createInstance(const std::string & derived_class_name, ClassLoader * load
     CONSOLE_BRIDGE_logError(
       "class_loader.impl: No metaobject exists for class type %s.", derived_class_name.c_str());
   }
+  // Check ownership under the lock (other threads change it), but construct outside it.
+  const bool owned_by_loader = factory != nullptr && factory->isOwnedBy(loader);
+  const bool owned_by_nobody = factory != nullptr && !owned_by_loader &&
+    factory->isOwnedBy(nullptr);
   getPluginBaseToFactoryMapMapMutex().unlock();
 
   Base * obj = nullptr;
-  if (factory != nullptr && factory->isOwnedBy(loader)) {
+  if (owned_by_loader) {
     obj = factory->create(std::forward<Args>(args)...);
-  } else if (factory && factory->isOwnedBy(nullptr)) {
+  } else if (owned_by_nobody) {
     CONSOLE_BRIDGE_logDebug(
       "%s",
       "class_loader.impl: ALERT!!! "
@@ -468,6 +458,39 @@ void loadLibrary(const std::string & library_path, ClassLoader * loader);
  */
 CLASS_LOADER_PUBLIC
 void unloadLibrary(const std::string & library_path, ClassLoader * loader);
+
+/**
+ * @brief Keeps a loaded library mapped in memory until the process exits.
+ *
+ * Used for libraries that unmanaged instances were created from: nothing tells class_loader when
+ * those are deleted, so the library's code must stay mapped even after it is unloaded.
+ * Bookkeeping is unaffected; unloadLibrary() still detaches it from its ClassLoaders.
+ *
+ * @param library_path - The name of the (already loaded) library to pin
+ */
+CLASS_LOADER_PUBLIC
+void pinLibrary(const std::string & library_path);
+
+/**
+ * @brief Opens another handle to an already loaded library, which keeps it loaded until closed
+ *
+ * The library is opened by the path the dynamic linker resolved when it was first loaded, so the
+ * new handle refers to the same library even if the original path would now resolve differently.
+ *
+ * @param library_path - The name of the (already loaded) library
+ * @return The new handle, or nullptr if the library is not loaded
+ * @throws std::runtime_error if the library could not be opened again
+ */
+CLASS_LOADER_PUBLIC
+std::shared_ptr<SharedLibrary> openLoadedLibraryAgain(const std::string & library_path);
+
+/**
+ * @brief Closes a handle from openLoadedLibraryAgain() without overlapping other loads or unloads
+ *
+ * @param handle - The handle to close; reset to nullptr
+ */
+CLASS_LOADER_PUBLIC
+void closeLibraryHandle(std::shared_ptr<SharedLibrary> & handle);
 
 }  // namespace impl
 }  // namespace class_loader
