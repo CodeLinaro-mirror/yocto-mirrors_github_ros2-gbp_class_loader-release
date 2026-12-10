@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -132,7 +133,7 @@ public:
   {
     return std::shared_ptr<Base>(
       createRawInstance<Base>(derived_class_name, true, std::forward<Args>(args)...),
-      [this](Base * p) {onPluginDeletion<Base>(p);}
+      makeDeleter<Base>()
     );
   }
 
@@ -159,7 +160,7 @@ public:
     Base * raw = createRawInstance<Base>(derived_class_name, true, std::forward<Args>(args)...);
     return std::unique_ptr<Base, DeleterType<Base>>(
       raw,
-      [this](Base * p) {onPluginDeletion<Base>(p);}
+      makeDeleter<Base>()
     );
   }
 
@@ -171,6 +172,8 @@ public:
    *
    * Creating an unmanaged instance disables dynamically unloading libraries when
    * managed pointers go out of scope for all class loaders in this process.
+   * The library the instance came from stays in memory until the process exits, so the instance
+   * remains usable after this ClassLoader is destroyed or the library is unloaded.
    *
    * @param derived_class_name
    *   The name of the class we want to create (@see getAvailableClasses()).
@@ -266,6 +269,25 @@ public:
   int unloadLibrary();
 
 private:
+  /// Deleter for managed instances that stays valid if the instance outlives this ClassLoader.
+  template<class Base>
+  DeleterType<Base> makeDeleter()
+  {
+    return [context = deleter_context_](Base * p) {
+             std::lock_guard<std::recursive_mutex> lock(context->mutex);
+             if (context->loader) {
+               context->loader->onPluginDeletion<Base>(p);
+             } else {
+               // The ClassLoader is gone, but its handle in context->library kept the library
+               // loaded. The last instance closes it.
+               delete p;
+               if (context->orphaned_instances > 0 && --context->orphaned_instances == 0) {
+                 impl::closeLibraryHandle(context->library);
+               }
+             }
+           };
+  }
+
   /**
    * @brief Callback method when a plugin created by this class loader is destroyed
    *
@@ -330,7 +352,7 @@ private:
       CONSOLE_BRIDGE_logInform(
         "%s",
         "class_loader::ClassLoader: "
-        "An attempt is being made to create a managed plugin instance (i.e. boost::shared_ptr), "
+        "An attempt is being made to create a managed plugin instance (i.e. std::shared_ptr), "
         "however an unmanaged instance was created within this process address space. "
         "This means libraries for the managed instances will not be shutdown automatically on "
         "final plugin destruction if on demand (lazy) loading/unloading mode is used."
@@ -342,6 +364,21 @@ private:
 
     Base * obj = class_loader::impl::createInstance<Base>(derived_class_name, this,
         std::forward<Args>(args)...);
+
+    if (!managed) {
+      // Unmanaged instances may outlive this loader or its library being unloaded.
+      // The instance already exists, so a failure here must not propagate and leak it.
+      try {
+        class_loader::impl::pinLibrary(getLibraryPath());
+      } catch (const std::exception & e) {
+        CONSOLE_BRIDGE_logWarn(
+          "class_loader::ClassLoader: Could not pin library %s: %s",
+          getLibraryPath().c_str(), e.what());
+      } catch (...) {
+        CONSOLE_BRIDGE_logWarn(
+          "class_loader::ClassLoader: Could not pin library %s.", getLibraryPath().c_str());
+      }
+    }
 
     if (managed) {
       std::lock_guard<std::recursive_mutex> lock(plugin_ref_count_mutex_);
@@ -381,6 +418,17 @@ private:
   int plugin_ref_count_;
   std::recursive_mutex plugin_ref_count_mutex_;
   static std::atomic<bool> has_unmanaged_instance_been_created_;
+
+  struct DeleterContext
+  {
+    std::recursive_mutex mutex;
+    ClassLoader * loader = nullptr;  // Cleared when the ClassLoader is destroyed.
+    // Set when the ClassLoader is destroyed while managed instances still exist: a handle of
+    // their own that keeps the library loaded, and how many instances still need it.
+    std::shared_ptr<impl::SharedLibrary> library;
+    std::size_t orphaned_instances = 0;
+  };
+  std::shared_ptr<DeleterContext> deleter_context_;
 };
 
 }  // namespace class_loader
